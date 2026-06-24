@@ -131,4 +131,46 @@ describe("thread execution plan input sources", () => {
       });
     });
   });
+
+  it("allows non-ACP provider ids for runtime-registered providers", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, {
+        id: "host-source-aware-fake-provider",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+
+      const resolution = resolveProjectExecutionDefaultsForCreate(
+        harness.deps,
+        {
+          model: "fake-model",
+          projectId: project.id,
+          providerId: "fake",
+        },
+      );
+
+      expect(resolution.providerId).toBe("fake");
+      expect(resolution.executionDefaults).toBeNull();
+    });
+  });
+
+  it("rejects ACP providers that are not built in, custom, or known", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, {
+        id: "host-source-aware-unsupported-provider",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+
+      expect(() =>
+        resolveProjectExecutionDefaultsForCreate(harness.deps, {
+          model: "acp-default",
+          projectId: project.id,
+          providerId: "acp-gemini",
+        }),
+      ).toThrow('Provider "acp-gemini" is not supported.');
+    });
+  });
 });

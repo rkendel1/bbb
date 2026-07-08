@@ -12,6 +12,17 @@ export const bbDesktopInfoSchema = z.object({
   updateAvailable: z.boolean(),
   updateDownloaded: z.boolean(),
   version: z.string().min(1),
+  /**
+   * True when relaunching would interrupt agents on a shell-owned local
+   * runtime, so a deferred "relaunch when agents finish" install is offered.
+   * Absent on desktop shells that predate deferred installs.
+   */
+  canDeferInstall: z.boolean().optional(),
+  /**
+   * True while a "relaunch when agents finish" install is pending. Absent on
+   * desktop shells that predate deferred installs.
+   */
+  deferredInstall: z.boolean().optional(),
 });
 export type BbDesktopInfo = z.infer<typeof bbDesktopInfoSchema>;
 
@@ -40,6 +51,14 @@ export interface BbDesktopApi extends BbDesktopInfo {
   checkForUpdates(): Promise<BbDesktopInfo>;
   getInfo(): Promise<BbDesktopInfo>;
   installUpdate(): Promise<void>;
+  /**
+   * Defer the downloaded update: the main process polls the owned runtime and
+   * relaunches once no agents have been running for a quiet period. Optional
+   * for desktop shells that predate deferred installs.
+   */
+  installUpdateWhenIdle?(): Promise<void>;
+  /** Cancel a pending deferred install. Optional like installUpdateWhenIdle. */
+  cancelDeferredInstall?(): Promise<void>;
   onChange(listener: BbDesktopInfoChangeHandler): BbDesktopInfoUnsubscribe;
   /**
    * Subscribe to native desktop requests to open the current thread's secondary

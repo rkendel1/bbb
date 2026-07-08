@@ -45,9 +45,12 @@ import type {
   SendQueuedMessageResponse,
   SetQueuedMessageGroupBoundaryRequest,
   SendMessageRequest,
+  SystemAgentActivityResponse,
   SystemConfigResponse,
   SystemExecutionOptionsResponse,
   SystemProviderInfo,
+  SystemSelfUpdateMode,
+  SystemSelfUpdateState,
   SystemVersionResponse,
   TimelinePaginationCursor,
   SystemVoiceTranscriptionResponse,
@@ -1742,6 +1745,28 @@ export async function getSystemVersion(
 ): Promise<SystemVersionResponse> {
   return request<SystemVersionResponse>(
     apiClient.system.version.$get({}, requestOptions(signal)),
+  );
+}
+
+export async function getSystemAgentActivity(
+  signal?: AbortSignal,
+): Promise<SystemAgentActivityResponse> {
+  return request<SystemAgentActivityResponse>(
+    apiClient.system.agents.activity.$get({}, requestOptions(signal)),
+  );
+}
+
+export async function scheduleSelfUpdate(
+  mode: SystemSelfUpdateMode,
+): Promise<SystemSelfUpdateState> {
+  return request<SystemSelfUpdateState>(
+    apiClient.system.update.schedule.$post({ json: { mode } }),
+  );
+}
+
+export async function cancelSelfUpdate(): Promise<SystemSelfUpdateState> {
+  return request<SystemSelfUpdateState>(
+    apiClient.system.update.schedule.$delete({}),
   );
 }
 

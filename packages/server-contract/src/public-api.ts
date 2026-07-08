@@ -105,7 +105,10 @@ import type {
   SystemConfigResponse,
   SystemExecutionOptionsQuery,
   SystemExecutionOptionsResponse,
+  SystemAgentActivityResponse,
   SystemProviderInfo,
+  SystemSelfUpdateScheduleRequest,
+  SystemSelfUpdateState,
   SystemVersionResponse,
   SystemVoiceTranscriptionForm,
   SystemVoiceTranscriptionResponse,
@@ -198,6 +201,7 @@ import {
   setQueuedMessageGroupBoundaryRequestSchema,
   sendQueuedMessageRequestSchema,
   systemExecutionOptionsQuerySchema,
+  systemSelfUpdateScheduleRequestSchema,
   threadEventWaitQuerySchema,
   threadEventsQuerySchema,
   threadFilesRawQuerySchema,
@@ -1047,6 +1051,31 @@ export const publicApiRoutes = {
       method: "get",
       request: noRequest(),
       response: jsonResponse<SystemVersionResponse>(),
+    }),
+    // Stage the latest bb-app version and apply it either once no agents are
+    // running (mode "when-idle") or as soon as it is staged (mode "now",
+    // interrupting running agents). POST schedules (idempotent per version;
+    // re-posting "now" escalates a waiting schedule); DELETE cancels a
+    // pending schedule. Both return the resulting state.
+    scheduleSelfUpdate: defineRoute({
+      path: "/system/update/schedule",
+      method: "post",
+      request: jsonRequest<EmptyInput, SystemSelfUpdateScheduleRequest>(
+        systemSelfUpdateScheduleRequestSchema,
+      ),
+      response: jsonResponse<SystemSelfUpdateState>(),
+    }),
+    cancelSelfUpdate: defineRoute({
+      path: "/system/update/schedule",
+      method: "delete",
+      request: noRequest(),
+      response: jsonResponse<SystemSelfUpdateState>(),
+    }),
+    agentActivity: defineRoute({
+      path: "/system/agents/activity",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<SystemAgentActivityResponse>(),
     }),
   },
 

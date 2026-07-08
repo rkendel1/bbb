@@ -16,9 +16,18 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
+  APP_SURFACE_DESKTOP,
   APP_SURFACE_ENV_NAME,
   APP_SURFACE_WEB,
+  parseAppSurface,
 } from "@bb/config/app-surface";
+import {
+  BB_SELF_UPDATE_EXIT_CODE,
+  BB_SELF_UPDATE_PROTOCOL_ENV_NAME,
+  formatSelfUpdateSentinelPath,
+  selfUpdateSentinelSchema,
+  type SelfUpdateSentinel,
+} from "@bb/config/self-update";
 import {
   BB_APP_MANAGED_CONFIG_KEYS,
   bbAppManagedEnvFileSchema,
@@ -337,6 +346,19 @@ interface RestartManagedProcessArgs {
   start: StartManagedProcess;
 }
 
+/** Replacement start context + closures for a staged self-update. */
+export interface SelfUpdateSwap {
+  context: BbAppStartContext;
+  startDaemon: StartManagedProcess;
+  startServer: StartManagedProcess;
+}
+
+/**
+ * Consumes the self-update sentinel (if any) and returns the swap to the
+ * staged version, or null when there is nothing valid to swap to.
+ */
+export type TrySelfUpdateSwapFn = () => Promise<SelfUpdateSwap | null>;
+
 export interface SuperviseFullStackProcessesArgs {
   context: BbAppStartContext;
   delayMilliseconds: DelayMillisecondsFn;
@@ -344,6 +366,8 @@ export interface SuperviseFullStackProcessesArgs {
   processes: ManagedFullStackProcesses;
   startDaemon: StartManagedProcess;
   startServer: StartManagedProcess;
+  /** Absent when the caller does not support self-update (tests, futures). */
+  trySelfUpdateSwap?: TrySelfUpdateSwapFn;
 }
 
 export interface TerminateManagedFullStackProcessesArgs {
@@ -400,6 +424,12 @@ interface CreateSharedEnvArgs {
 interface CreateServerEnvArgs {
   context: BbAppStartContext;
   env: NodeJS.ProcessEnv;
+  /**
+   * Whether this launcher will honor the self-update swap protocol for the
+   * spawned server. False for standalone bb-server (no supervision) and when
+   * running under the desktop shell (electron-updater owns updates there).
+   */
+  selfUpdateProtocol: boolean;
 }
 
 interface CreateServerBaseEnvArgs {
@@ -1109,7 +1139,23 @@ export function resolveBbAppStartContext(
   args: ResolveBbAppStartContextArgs,
 ): BbAppStartContext {
   const entrypointDir = dirname(fileURLToPath(args.entrypointUrl));
-  const packageRoot = resolve(entrypointDir, "..");
+  return resolveBbAppStartContextFromPackageRoot({
+    env: args.env,
+    homeDir: args.homeDir,
+    packageRoot: resolve(entrypointDir, ".."),
+  });
+}
+
+export interface ResolveBbAppStartContextFromPackageRootArgs {
+  env: NodeJS.ProcessEnv;
+  homeDir: string;
+  packageRoot: string;
+}
+
+export function resolveBbAppStartContextFromPackageRoot(
+  args: ResolveBbAppStartContextFromPackageRootArgs,
+): BbAppStartContext {
+  const packageRoot = args.packageRoot;
   const dataDir = resolveDataDir({ env: args.env, homeDir: args.homeDir });
   const serverPort = resolvePort({
     defaultPort: BB_PROD_SERVER_PORT,
@@ -1822,6 +1868,30 @@ async function pathExists(pathToCheck: string): Promise<boolean> {
   }
 }
 
+/**
+ * Read and delete the self-update sentinel. One-shot on purpose: a swap that
+ * fails must not retry on the next server exit, or a broken staged install
+ * would wedge the restart loop.
+ */
+async function consumeSelfUpdateSentinel(
+  dataDir: string,
+): Promise<SelfUpdateSentinel | null> {
+  const sentinelPath = formatSelfUpdateSentinelPath(dataDir);
+  let rawContents: string;
+  try {
+    rawContents = await readFile(sentinelPath, "utf8");
+  } catch {
+    return null;
+  }
+  await unlink(sentinelPath).catch(() => undefined);
+  try {
+    return selfUpdateSentinelSchema.parse(JSON.parse(rawContents));
+  } catch {
+    log(yellow("!"), "Ignoring malformed self-update sentinel");
+    return null;
+  }
+}
+
 async function readPersistedHostId(dataDir: string): Promise<string | null> {
   try {
     const value = (
@@ -2113,7 +2183,7 @@ function createSharedEnv(args: CreateSharedEnvArgs): NodeJS.ProcessEnv {
 }
 
 function createServerEnv(args: CreateServerEnvArgs): NodeJS.ProcessEnv {
-  return {
+  const env: NodeJS.ProcessEnv = {
     ...args.env,
     BB_APP_VERSION: args.context.appVersion,
     [APP_SURFACE_ENV_NAME]: APP_SURFACE_WEB,
@@ -2122,6 +2192,12 @@ function createServerEnv(args: CreateServerEnvArgs): NodeJS.ProcessEnv {
     BB_SERVER_PORT: String(args.context.serverPort),
     NODE_ENV: "production",
   };
+  if (args.selfUpdateProtocol) {
+    env[BB_SELF_UPDATE_PROTOCOL_ENV_NAME] = "1";
+  } else {
+    delete env[BB_SELF_UPDATE_PROTOCOL_ENV_NAME];
+  }
+  return env;
 }
 
 function createDaemonEnv(
@@ -2296,6 +2372,7 @@ Usage:
     env: createServerEnv({
       context: runtime.context,
       env: runtime.serverEnv,
+      selfUpdateProtocol: false,
     }),
     stdio: "inherit",
   });
@@ -2620,9 +2697,111 @@ export async function terminateManagedFullStackProcesses(
   await Promise.all(terminationPromises);
 }
 
+/**
+ * The context and start closures supervision currently launches from. A
+ * successful self-update swap replaces all three, so later crash restarts
+ * relaunch the updated version.
+ */
+interface SupervisedStack {
+  context: BbAppStartContext;
+  startDaemon: StartManagedProcess;
+  startServer: StartManagedProcess;
+}
+
+/** Restart one child from the current stack. False means shutdown began. */
+async function restartFromStack(
+  args: SuperviseFullStackProcessesArgs,
+  stack: SupervisedStack,
+  processName: ManagedProcessName,
+): Promise<boolean> {
+  const restarted = await restartManagedProcess({
+    context: stack.context,
+    delayMilliseconds: args.delayMilliseconds,
+    isShutdownRequested: args.isShutdownRequested,
+    processName,
+    start: processName === "server" ? stack.startServer : stack.startDaemon,
+  });
+  return restarted !== null;
+}
+
+type SelfUpdateSwapOutcome =
+  | "rolled-back"
+  | "shutdown"
+  | "swapped"
+  | "unusable";
+
+/**
+ * Handle a server exit that requested a self-update: consume the sentinel and
+ * restart both children from the staged version, mutating the stack on
+ * success. A staged version that fails to start is torn down and the current
+ * version restarted ("rolled-back"); "unusable" means there was nothing valid
+ * to swap to and the caller should restart the server normally.
+ */
+async function applySelfUpdateSwap(
+  args: SuperviseFullStackProcessesArgs,
+  stack: SupervisedStack,
+): Promise<SelfUpdateSwapOutcome> {
+  const swap = (await args.trySelfUpdateSwap?.()) ?? null;
+  if (args.isShutdownRequested()) {
+    return "shutdown";
+  }
+  if (swap === null) {
+    return "unusable";
+  }
+
+  log(
+    yellow("!"),
+    `Server stopped for a self-update - switching to bb-app ${swap.context.appVersion}`,
+  );
+  const daemonRun = args.processes.daemonRun;
+  if (daemonRun !== null) {
+    await daemonRun.terminate("SIGTERM");
+    if (args.processes.daemonRun === daemonRun) {
+      args.processes.daemonRun = null;
+    }
+  }
+
+  beginStep(`Starting bb-app ${swap.context.appVersion}`);
+  try {
+    await swap.startServer();
+    await swap.startDaemon();
+    stack.context = swap.context;
+    stack.startServer = swap.startServer;
+    stack.startDaemon = swap.startDaemon;
+    endStep(green("✓"), `Updated to bb-app ${swap.context.appVersion}`);
+    return "swapped";
+  } catch {
+    endStep(
+      red("✗"),
+      `bb-app ${swap.context.appVersion} failed to start - restarting the current version`,
+    );
+    // A half-started new stack may be running (e.g. server healthy but
+    // daemon failed); tear it down before restarting the old version.
+    await terminateManagedFullStackProcesses({
+      processes: args.processes,
+      signal: "SIGTERM",
+    });
+    args.processes.serverRun = null;
+    args.processes.daemonRun = null;
+    if (!(await restartFromStack(args, stack, "server"))) {
+      return "shutdown";
+    }
+    if (!(await restartFromStack(args, stack, "daemon"))) {
+      return "shutdown";
+    }
+    return "rolled-back";
+  }
+}
+
 export async function superviseFullStackProcesses(
   args: SuperviseFullStackProcessesArgs,
 ): Promise<FullStackSupervisionResult> {
+  const stack: SupervisedStack = {
+    context: args.context,
+    startDaemon: args.startDaemon,
+    startServer: args.startServer,
+  };
+
   while (!args.isShutdownRequested()) {
     const serverRun = args.processes.serverRun;
     const daemonRun = args.processes.daemonRun;
@@ -2635,53 +2814,47 @@ export async function superviseFullStackProcesses(
       return "shutdown";
     }
 
-    log(
-      yellow("!"),
-      `${formatManagedProcessLabel(exitedProcess.processName)} exited with ${formatProcessExitResult(
-        exitedProcess.result,
-      )} - restarting ${formatManagedProcessLabel(exitedProcess.processName)}`,
-    );
-
-    if (exitedProcess.processName === "server") {
+    const exitedName = exitedProcess.processName;
+    if (exitedName === "server") {
       if (args.processes.serverRun === serverRun) {
         args.processes.serverRun = null;
       }
-      await args.delayMilliseconds({
-        ms: MANAGED_PROCESS_RESTART_RETRY_DELAY_MS,
-      });
-      if (args.isShutdownRequested()) {
-        return "shutdown";
-      }
-      const restartedServer = await restartManagedProcess({
-        context: args.context,
-        delayMilliseconds: args.delayMilliseconds,
-        isShutdownRequested: args.isShutdownRequested,
-        processName: "server",
-        start: args.startServer,
-      });
-      if (restartedServer === null) {
-        return "shutdown";
-      }
-      continue;
-    }
-
-    if (args.processes.daemonRun === daemonRun) {
+    } else if (args.processes.daemonRun === daemonRun) {
       args.processes.daemonRun = null;
     }
+
+    if (
+      exitedName === "server" &&
+      exitedProcess.result.code === BB_SELF_UPDATE_EXIT_CODE &&
+      args.trySelfUpdateSwap !== undefined
+    ) {
+      const outcome = await applySelfUpdateSwap(args, stack);
+      if (outcome === "shutdown") {
+        return "shutdown";
+      }
+      if (outcome !== "unusable") {
+        continue;
+      }
+      log(
+        yellow("!"),
+        "Server exited for a self-update but no staged update was usable - restarting server",
+      );
+    } else {
+      log(
+        yellow("!"),
+        `${formatManagedProcessLabel(exitedName)} exited with ${formatProcessExitResult(
+          exitedProcess.result,
+        )} - restarting ${formatManagedProcessLabel(exitedName)}`,
+      );
+    }
+
     await args.delayMilliseconds({
       ms: MANAGED_PROCESS_RESTART_RETRY_DELAY_MS,
     });
     if (args.isShutdownRequested()) {
       return "shutdown";
     }
-    const restartedDaemon = await restartManagedProcess({
-      context: args.context,
-      delayMilliseconds: args.delayMilliseconds,
-      isShutdownRequested: args.isShutdownRequested,
-      processName: "daemon",
-      start: args.startDaemon,
-    });
-    if (restartedDaemon === null) {
+    if (!(await restartFromStack(args, stack, exitedName))) {
       return "shutdown";
     }
   }
@@ -2774,9 +2947,15 @@ export async function runBbApp(
 
   const context = runtime.context;
   const outputBuffer = createOutputBuffer();
+  // Desktop owns updates through electron-updater; advertising the swap
+  // protocol there would fork the runtime version away from the bundle.
+  const selfUpdateProtocol =
+    parseAppSurface(runtime.env[APP_SURFACE_ENV_NAME] ?? "") !==
+    APP_SURFACE_DESKTOP;
   const serverEnv = createServerEnv({
     context,
     env: runtime.serverEnv,
+    selfUpdateProtocol,
   });
   const sharedEnv = createSharedEnv({
     context,
@@ -2883,6 +3062,57 @@ export async function runBbApp(
     process.stdout.write("\n");
     log(" ", dim("Press Ctrl+C to stop"));
 
+    const trySelfUpdateSwap: TrySelfUpdateSwapFn = async () => {
+      const sentinel = await consumeSelfUpdateSentinel(context.dataDir);
+      if (sentinel === null) {
+        return null;
+      }
+      try {
+        // Resolve symlinks (e.g. /tmp -> /private/tmp on macOS): the daemon
+        // bundle only runs its main() when argv[1] string-equals its own
+        // resolved module path, so a symlinked spawn path exits silently.
+        const stagedPackageRoot = realpathSync(sentinel.stagedPackageRoot);
+        const stagedVersion = readBbAppPackageVersion(stagedPackageRoot);
+        if (stagedVersion !== sentinel.targetVersion) {
+          throw new Error(
+            `staged version ${stagedVersion} does not match target ${sentinel.targetVersion}`,
+          );
+        }
+        const stagedContext = resolveBbAppStartContextFromPackageRoot({
+          env: runtime.env,
+          homeDir: homedir(),
+          packageRoot: stagedPackageRoot,
+        });
+        assertBbAppArtifacts(stagedContext);
+        const stagedServerEnv = createServerEnv({
+          context: stagedContext,
+          env: runtime.serverEnv,
+          selfUpdateProtocol,
+        });
+        return {
+          context: stagedContext,
+          startServer: () =>
+            startFullStackServerProcess({
+              context: stagedContext,
+              env: stagedServerEnv,
+              outputBuffer,
+              processes,
+            }),
+          startDaemon: () =>
+            startFullStackDaemonProcess({
+              autoJoinEnv,
+              context: stagedContext,
+              outputBuffer,
+              processes,
+            }),
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        log(yellow("!"), `Ignoring staged self-update: ${message}`);
+        return null;
+      }
+    };
+
     outputBuffer.flush();
     const supervisionResult = await superviseFullStackProcesses({
       context,
@@ -2891,6 +3121,7 @@ export async function runBbApp(
       processes,
       startDaemon,
       startServer,
+      trySelfUpdateSwap,
     });
     await completeFullStackSupervision({ shutdownPromise, supervisionResult });
   } catch (error) {

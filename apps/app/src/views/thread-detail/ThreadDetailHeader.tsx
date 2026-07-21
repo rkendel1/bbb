@@ -27,6 +27,15 @@ import { ThreadTitleMentions } from "@/components/thread/ThreadTitleMentions";
 import { SecondaryPanelHostLayoutContext } from "@/components/secondary-panel/SecondaryPanelHostLayoutContext";
 import { usePaneContext } from "./PaneContext";
 import { PaneMaximizeButton } from "./PaneMaximizeButton";
+import { useThreadSplitsEnabled } from "@/hooks/useThreadSplitsEnabled";
+import { useThreadPaneEntryPoints } from "./useThreadPaneEntryPoints";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@bb/shared-ui/context-menu";
 
 const THREAD_HEADER_ACTION_BUTTON_CLASS =
   COARSE_POINTER_TOOLBAR_ACTION_BUTTON_CLASS;
@@ -47,7 +56,9 @@ interface ThreadDetailHeaderProps {
   onToggleSecondaryPanel: () => void;
   /** Plugin-contributed thread action buttons (design §4.9); optional. */
   pluginActions?: ReactNode;
+  projectId: string;
   threadHeaderGitActions: ThreadHeaderGitAction[];
+  threadId: string;
   threadTitle: string;
   workspaceOpenButton?: ReactNode;
 }
@@ -60,12 +71,15 @@ export function ThreadDetailHeader({
   onOpenThreadGitAction,
   onToggleSecondaryPanel,
   pluginActions,
+  projectId,
   threadHeaderGitActions,
+  threadId,
   threadTitle,
   workspaceOpenButton,
 }: ThreadDetailHeaderProps) {
   const [primaryAction, ...secondaryActions] = threadHeaderGitActions;
   const renderAsDrawer = useIsCompactViewport();
+  const threadSplitsEnabled = useThreadSplitsEnabled();
   const [desktopInfo] = useState(getBbDesktopInfo);
   const panelShortcut = useAppCommandShortcut("panel.toggle");
   const usesDesktopChrome = shouldUseMacosDesktopChrome(desktopInfo);
@@ -177,6 +191,12 @@ export function ThreadDetailHeader({
           {primaryAction.label}
         </Button>
       ) : null}
+      {threadSplitsEnabled && !renderAsDrawer ? (
+        <ThreadPaneEntryPointButtons
+          projectId={projectId}
+          threadId={threadId}
+        />
+      ) : null}
       {showRightPanelToggle ? (
         <span className="inline-flex items-center gap-1.5">
           <AppCommandShortcutHint shortcut={panelShortcut} />
@@ -236,5 +256,75 @@ export function ThreadDetailHeader({
         beginPaneDrag && isFocused && "bg-surface-raised",
       )}
     />
+  );
+}
+
+function ThreadPaneEntryPointButtons({
+  projectId,
+  threadId,
+}: {
+  projectId: string;
+  threadId: string;
+}) {
+  const {
+    openDiff,
+    openTerminal,
+    newTerminal,
+    openTerminalSession,
+    runningTerminals,
+    isBusy,
+  } = useThreadPaneEntryPoints({
+    projectId,
+    threadId,
+  });
+
+  return (
+    <>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        className={HEADER_ICON_BUTTON_CLASS}
+        aria-label="Open diff pane"
+        onClick={openDiff}
+      >
+        <Icon name="FileDiff" />
+      </Button>
+      {/* Click reveals the thread's terminal (creating the first); threads can
+          hold any number, so alt-click and the context menu start more. */}
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className={HEADER_ICON_BUTTON_CLASS}
+            aria-label="Open terminal pane"
+            disabled={isBusy}
+            onClick={(event) =>
+              event.altKey ? newTerminal() : openTerminal()
+            }
+          >
+            <Icon name="Terminal" />
+          </Button>
+        </ContextMenuTrigger>
+        <ContextMenuContent>
+          <ContextMenuItem onSelect={newTerminal}>
+            <Icon name="Plus" />
+            New terminal
+          </ContextMenuItem>
+          {runningTerminals.length > 0 ? <ContextMenuSeparator /> : null}
+          {runningTerminals.map((terminal) => (
+            <ContextMenuItem
+              key={terminal.id}
+              onSelect={() => openTerminalSession(terminal.id)}
+            >
+              <Icon name="Terminal" />
+              {terminal.title}
+            </ContextMenuItem>
+          ))}
+        </ContextMenuContent>
+      </ContextMenu>
+    </>
   );
 }

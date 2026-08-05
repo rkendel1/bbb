@@ -39,6 +39,7 @@ function status(overrides: Partial<ConnectStatus> = {}): ConnectStatus {
     remoteClients: 0,
     lastRemoteActivityAt: null,
     shares: [],
+    cloudAiEnabled: true,
     ...overrides,
   };
 }
@@ -370,6 +371,6 @@ describe("connect settings section", () => {
     await slot.emitRealtime(CONNECT_REALTIME_CHANNEL, currentStatus);
 
     await slot.findByText("Get a connect code");
-    await slot.findByText("Remote access disconnected");
+    await slot.findByText("Disconnected from bb Cloud");
   });
 });

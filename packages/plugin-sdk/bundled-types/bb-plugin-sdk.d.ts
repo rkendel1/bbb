@@ -11885,6 +11885,9 @@ type ThreadBannerActionResult = {
 type ThreadUnarchiveResult = {
     ok: true;
 };
+type ThreadRestoreEnvironmentResult = {
+    ok: true;
+};
 type ThreadArchiveAllResult = ThreadArchiveAllResponse;
 type ThreadReadStateResult = ThreadResponse;
 type ThreadPinOrderResult = ThreadListResponse;
@@ -12105,6 +12108,7 @@ interface ThreadsArea {
     promptHistory(args: ThreadPromptHistoryArgs): Promise<ThreadPromptHistoryResult>;
     queuedMessages: ThreadQueuedMessagesArea;
     reorderPinned(args: ThreadPinOrderArgs): Promise<ThreadPinOrderResult>;
+    restoreEnvironment(args: ThreadActionArgs): Promise<ThreadRestoreEnvironmentResult>;
     search(args: ThreadSearchArgs): Promise<ThreadSearchResult>;
     send(args: ThreadSendArgs): Promise<ThreadSendResult>;
     spawn(args: ThreadSpawnArgs): Promise<ThreadSpawnResult>;

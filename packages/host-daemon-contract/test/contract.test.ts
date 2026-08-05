@@ -1024,10 +1024,13 @@ describe("host-daemon local schemas", () => {
 
 describe("host-daemon command schemas", () => {
   // Codex structured inference gained a required reasoning-effort field in
-  // version 70. Older daemons reject that strict command shape, so the bump
-  // forces an update before the server can send it.
-  it("uses protocol version 70 for explicit Codex inference reasoning", () => {
-    expect(HOST_DAEMON_PROTOCOL_VERSION).toBe(70);
+  // version 70, and version 71 requires a `createWorktree` that preserves an
+  // existing branch (checks it out in place instead of `-B`-resetting it to
+  // base) so environment restore recovers committed work instead of silently
+  // discarding it. Older daemons mishandle both, so each bump forces an update
+  // before the server relies on the new behavior.
+  it("uses protocol version 71 for restore-aware worktree provisioning", () => {
+    expect(HOST_DAEMON_PROTOCOL_VERSION).toBe(71);
   });
 
   it("binds Plan cancellation to a required turn id and typed result", () => {

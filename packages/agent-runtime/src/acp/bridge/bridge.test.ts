@@ -407,6 +407,59 @@ describe("acp bridge", () => {
     });
   });
 
+  it("reports the live loadSession handshake capability on model/list", async () => {
+    const supportedId = sendRequest("model/list", {
+      agent: {
+        command: process.execPath,
+        args: [FAKE_AGENT_PATH],
+        envVars: { FAKE_ACP_MODEL_CONFIG: "1", FAKE_ACP_LOAD_SESSION: "1" },
+      },
+      primaryModels: [],
+    });
+    expect((await waitForResponse(supportedId)).result).toMatchObject({
+      supportsSessionImport: true,
+    });
+
+    const unsupportedId = sendRequest("model/list", {
+      agent: {
+        command: process.execPath,
+        args: [FAKE_AGENT_PATH],
+        // FAKE_ACP_LOAD_SESSION omitted (unsupported); FAKE_ACP_MODEL_COUNT
+        // set only to give this agent command a distinct discovery cache key
+        // from the "supported" case above.
+        envVars: { FAKE_ACP_MODEL_CONFIG: "1", FAKE_ACP_MODEL_COUNT: "2" },
+      },
+      primaryModels: [],
+    });
+    expect((await waitForResponse(unsupportedId)).result).toMatchObject({
+      supportsSessionImport: false,
+    });
+  });
+
+  it("reports the live loadSession handshake capability for a CLI model-list agent too", async () => {
+    // An agent with a CLI model list (e.g. acp-grok) never runs the
+    // session-discovery path below (the catalog already satisfies the
+    // request), so the capability must be probed separately or it never gets
+    // learned for these agents.
+    const modelListId = sendRequest("model/list", {
+      listCommand: {
+        command: process.execPath,
+        args: ["-e", 'console.log("cli-model - CLI Model")'],
+      },
+      agent: {
+        command: process.execPath,
+        args: [FAKE_AGENT_PATH],
+        envVars: { FAKE_ACP_LOAD_SESSION: "1" },
+      },
+      primaryModels: [],
+    });
+
+    expect((await waitForResponse(modelListId)).result).toMatchObject({
+      models: [{ id: "cli-model", displayName: "CLI Model", isDefault: true }],
+      supportsSessionImport: true,
+    });
+  });
+
   it("discovers ACP-native models from session models state", async () => {
     const modelListId = sendRequest("model/list", {
       agent: {
@@ -1567,6 +1620,318 @@ describe("acp bridge", () => {
     expect(warning?.params).toMatchObject({
       threadId: "thread-resume-fallback",
     });
+  });
+
+  it("imports an external session and forwards its replayed history as historical updates", async () => {
+    const importId = sendRequest("thread/import", {
+      threadId: "thread-import-1",
+      providerThreadId: "external-sess-1",
+      cwd: workspaceDir,
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH] },
+      permissionMode: "full",
+      permissionEscalation: null,
+      workspaceWriteRoots: [workspaceDir],
+      envVars: { FAKE_ACP_LOAD_SESSION: "1", FAKE_ACP_REPLAY_UPDATES: "1" },
+    });
+    const response = await waitForResponse(importId);
+    expect(response.result).toEqual({ providerThreadId: "external-sess-1" });
+    startedProviderThreadIds.push("external-sess-1");
+
+    // The replay is forwarded (not dropped by the loading gate), each update
+    // marked historical for the adapter's replay translation.
+    const updates = notifications("acp/update").map(
+      (message) => message.params,
+    );
+    expect(updates).toHaveLength(3);
+    for (const update of updates) {
+      expect(update).toMatchObject({
+        threadId: "thread-import-1",
+        historical: true,
+      });
+    }
+    expect(agentMessageTexts()).toContain("replayed-agent");
+    // The historical frame closes once session/load settles.
+    const completed = notifications("acp/turn/completed").at(-1);
+    expect(completed?.params).toMatchObject({
+      threadId: "thread-import-1",
+      stopReason: "end_turn",
+      historical: true,
+    });
+    const identity = notifications("thread/identity").at(-1);
+    expect(identity?.params).toEqual({
+      threadId: "thread-import-1",
+      providerThreadId: "external-sess-1",
+    });
+    expect(notifications("acp/warning")).toHaveLength(0);
+  });
+
+  it("forwards distinct replayed user message ids on the wire", async () => {
+    const importId = sendRequest("thread/import", {
+      threadId: "thread-import-distinct-messages",
+      providerThreadId: "external-sess-distinct-messages",
+      cwd: workspaceDir,
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH] },
+      permissionMode: "full",
+      permissionEscalation: null,
+      workspaceWriteRoots: [workspaceDir],
+      envVars: {
+        FAKE_ACP_LOAD_SESSION: "1",
+        FAKE_ACP_REPLAY_UPDATES: "1",
+        FAKE_ACP_REPLAY_DISTINCT_USER_MESSAGES: "1",
+      },
+    });
+    const response = await waitForResponse(importId);
+    expect(response.result).toEqual({
+      providerThreadId: "external-sess-distinct-messages",
+    });
+    startedProviderThreadIds.push("external-sess-distinct-messages");
+
+    const updates = notifications("acp/update").map(
+      (message) => message.params as Record<string, unknown>,
+    );
+    const userChunkMessageIds = updates
+      .map((params) => params.update as Record<string, unknown>)
+      .filter((update) => update.sessionUpdate === "user_message_chunk")
+      .map((update) => update.messageId);
+    expect(userChunkMessageIds).toEqual([
+      "replay-msg-1",
+      "replay-msg-1",
+      "replay-msg-2",
+    ]);
+  });
+
+  it("refuses to import when the agent does not support session/load", async () => {
+    const importId = sendRequest("thread/import", {
+      threadId: "thread-import-unsupported",
+      providerThreadId: "external-sess-2",
+      cwd: workspaceDir,
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH] },
+      permissionMode: "full",
+      permissionEscalation: null,
+      workspaceWriteRoots: [workspaceDir],
+    });
+    const response = await waitForResponse(importId);
+    expect(response.error?.message).toMatch(
+      /does not support session\/load, so it cannot import/,
+    );
+    // No silent fresh-session fallback.
+    expect(notifications("thread/identity")).toHaveLength(0);
+  });
+
+  it("fails the import with a clear error when session/load fails", async () => {
+    const importId = sendRequest("thread/import", {
+      threadId: "thread-import-load-failure",
+      providerThreadId: "external-sess-3",
+      cwd: workspaceDir,
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH] },
+      permissionMode: "full",
+      permissionEscalation: null,
+      workspaceWriteRoots: [workspaceDir],
+      envVars: {
+        FAKE_ACP_LOAD_SESSION: "1",
+        FAKE_ACP_LOAD_SESSION_ERROR: "1",
+      },
+    });
+    const response = await waitForResponse(importId);
+    expect(response.error?.message).toMatch(
+      /failed to load session "external-sess-3".*session storage corrupted/,
+    );
+    // No silent fresh-session fallback: no session was established.
+    expect(notifications("thread/identity")).toHaveLength(0);
+    expect(notifications("acp/warning")).toHaveLength(0);
+  });
+
+  it("closes the historical turn before reporting a session/load failure that replayed part of the history", async () => {
+    const importId = sendRequest("thread/import", {
+      threadId: "thread-import-load-failure-partial-replay",
+      providerThreadId: "external-sess-4",
+      cwd: workspaceDir,
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH] },
+      permissionMode: "full",
+      permissionEscalation: null,
+      workspaceWriteRoots: [workspaceDir],
+      envVars: {
+        FAKE_ACP_LOAD_SESSION: "1",
+        FAKE_ACP_LOAD_SESSION_ERROR: "1",
+        FAKE_ACP_REPLAY_UPDATES: "1",
+      },
+    });
+    const response = await waitForResponse(importId);
+    expect(response.error?.message).toMatch(
+      /failed to load session "external-sess-4".*session storage corrupted/,
+    );
+
+    // The partial replay was forwarded before the failure...
+    const updates = notifications("acp/update").map(
+      (message) => message.params,
+    );
+    expect(updates.length).toBeGreaterThan(0);
+    for (const update of updates) {
+      expect(update).toMatchObject({
+        threadId: "thread-import-load-failure-partial-replay",
+        historical: true,
+      });
+    }
+    // ...and the synthetic historical turn it opened is closed before the
+    // error result, instead of staying open forever.
+    const completedIndex = output.messages.findIndex(
+      (message) => message.method === "acp/turn/completed",
+    );
+    const responseIndex = output.messages.findIndex(
+      (message) => message.id === importId,
+    );
+    expect(completedIndex).toBeGreaterThanOrEqual(0);
+    expect(completedIndex).toBeLessThan(responseIndex);
+    const completed = notifications("acp/turn/completed").at(-1);
+    expect(completed?.params).toMatchObject({
+      threadId: "thread-import-load-failure-partial-replay",
+      stopReason: "cancelled",
+      historical: true,
+    });
+    expect(notifications("thread/identity")).toHaveLength(0);
+  });
+
+  it("refuses to import the same provider session into a second bb thread", async () => {
+    const firstImportId = sendRequest("thread/import", {
+      threadId: "thread-import-dup-1",
+      providerThreadId: "external-sess-dup",
+      cwd: workspaceDir,
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH] },
+      permissionMode: "full",
+      permissionEscalation: null,
+      workspaceWriteRoots: [workspaceDir],
+      envVars: { FAKE_ACP_LOAD_SESSION: "1" },
+    });
+    const firstResponse = await waitForResponse(firstImportId);
+    expect(firstResponse.result).toEqual({
+      providerThreadId: "external-sess-dup",
+    });
+    startedProviderThreadIds.push("external-sess-dup");
+
+    const secondImportId = sendRequest("thread/import", {
+      threadId: "thread-import-dup-2",
+      providerThreadId: "external-sess-dup",
+      cwd: workspaceDir,
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH] },
+      permissionMode: "full",
+      permissionEscalation: null,
+      workspaceWriteRoots: [workspaceDir],
+      // A replaying agent must never get the chance to forward history for a
+      // provider session id this second import is rejected for: the dup
+      // check runs before session/load, not after.
+      envVars: { FAKE_ACP_LOAD_SESSION: "1", FAKE_ACP_REPLAY_UPDATES: "1" },
+    });
+    const secondResponse = await waitForResponse(secondImportId);
+    expect(secondResponse.error?.message).toMatch(
+      /already bound to bb thread "thread-import-dup-1"/,
+    );
+    // No history was replayed and no historical turn was opened (let alone
+    // left open) for the rejected thread.
+    const rejectedUpdates = notifications("acp/update").filter(
+      (message) =>
+        (message.params as { threadId?: string } | undefined)?.threadId ===
+        "thread-import-dup-2",
+    );
+    expect(rejectedUpdates).toHaveLength(0);
+    const rejectedCompletions = notifications("acp/turn/completed").filter(
+      (message) =>
+        (message.params as { threadId?: string } | undefined)?.threadId ===
+        "thread-import-dup-2",
+    );
+    expect(rejectedCompletions).toHaveLength(0);
+    // The first thread's binding is untouched: a turn/start against the
+    // shared provider session id still routes to the first bb thread.
+    const turnId = sendRequest("turn/start", {
+      threadId: "external-sess-dup",
+      input: [{ type: "text", text: "hi", mentions: [] }],
+    });
+    const turnResponse = await waitForResponse(turnId);
+    expect(turnResponse.error).toBeUndefined();
+    const completed = await waitFor(
+      () => notifications("acp/turn/completed").at(-1),
+      "turn/completed",
+    );
+    expect(completed.params).toMatchObject({
+      threadId: "thread-import-dup-1",
+    });
+  });
+
+  it("refuses a concurrent second import of the same provider session before either binds", async () => {
+    // Sent back-to-back, with neither awaited before the other is sent: both
+    // requests reach the pre-load unbound check (before session/load, before
+    // any binding exists) in the same race window this regresses. The first
+    // import's session/load is delayed and replays history: the pre-load
+    // reservation must be claimed right after its own pre-load check (well
+    // before session/load returns), so the second import is refused before
+    // it can dispatch session/load at all, and the first import's delayed
+    // session/load stays the sole path to any replay.
+    const firstImportId = sendRequest("thread/import", {
+      threadId: "thread-import-race-1",
+      providerThreadId: "external-sess-race",
+      cwd: workspaceDir,
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH] },
+      permissionMode: "full",
+      permissionEscalation: null,
+      workspaceWriteRoots: [workspaceDir],
+      envVars: {
+        FAKE_ACP_LOAD_SESSION: "1",
+        FAKE_ACP_REPLAY_UPDATES: "1",
+        // Widens the in-flight window so the second import's spawn +
+        // initialize reliably lands before the first import's session/load
+        // resolves, in case the reservation regresses.
+        FAKE_ACP_LOAD_SESSION_DELAY_MS: "200",
+      },
+    });
+    const secondImportId = sendRequest("thread/import", {
+      threadId: "thread-import-race-2",
+      providerThreadId: "external-sess-race",
+      cwd: workspaceDir,
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH] },
+      permissionMode: "full",
+      permissionEscalation: null,
+      workspaceWriteRoots: [workspaceDir],
+      envVars: { FAKE_ACP_LOAD_SESSION: "1" },
+    });
+
+    const [firstResponse, secondResponse] = await Promise.all([
+      waitForResponse(firstImportId),
+      waitForResponse(secondImportId),
+    ]);
+
+    const candidates = [
+      { threadId: "thread-import-race-1", response: firstResponse },
+      { threadId: "thread-import-race-2", response: secondResponse },
+    ];
+    const winner = candidates.find(
+      ({ response }) => response.result !== undefined,
+    );
+    const loser = candidates.find(({ response }) => response.error !== undefined);
+    // Exactly one request wins the binding; the reservation must stop the
+    // other before it ever forwards a session/load replay, instead of both
+    // racing session/load and one persisting a partial history copy.
+    expect(winner).toBeDefined();
+    expect(loser).toBeDefined();
+    expect(winner?.response.result).toEqual({
+      providerThreadId: "external-sess-race",
+    });
+    startedProviderThreadIds.push("external-sess-race");
+    expect(loser?.response.error?.message).toMatch(
+      new RegExp(
+        `already (bound to|being loaded by) bb thread "${winner?.threadId}"`,
+      ),
+    );
+    const loserUpdates = notifications("acp/update").filter(
+      (message) =>
+        (message.params as { threadId?: string } | undefined)?.threadId ===
+        loser?.threadId,
+    );
+    expect(loserUpdates).toHaveLength(0);
+    const loserCompletions = notifications("acp/turn/completed").filter(
+      (message) =>
+        (message.params as { threadId?: string } | undefined)?.threadId ===
+        loser?.threadId,
+    );
+    expect(loserCompletions).toHaveLength(0);
   });
 
   it("reports unexpected agent exits as a single provider error", async () => {

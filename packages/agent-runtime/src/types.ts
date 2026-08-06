@@ -166,6 +166,12 @@ export interface StartThreadArgs {
    * instead of starting fresh; absent means a normal start.
    */
   fork?: { sourceProviderThreadId: string };
+  /**
+   * Present means bind the new thread to this existing external provider
+   * session (ACP session import): the provider loads the session and replays
+   * its history as historical events. Absent means a normal start.
+   */
+  sessionImport?: { providerThreadId: string };
 }
 
 export interface StartThreadResult {
@@ -305,6 +311,11 @@ export interface AgentRuntime {
   listModels(args: ListModelsArgs): Promise<{
     models: AvailableModel[];
     selectedOnlyModels: AvailableModel[];
+    /**
+     * Live per-agent capability from the ACP `initialize` handshake
+     * (agentCapabilities.loadSession). Only set for ACP providers.
+     */
+    supportsSessionImport?: boolean;
   }>;
 
   listRunningProviders(): string[];

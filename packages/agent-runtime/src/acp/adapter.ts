@@ -104,6 +104,7 @@ import { acpVisibilityMetadata } from "./visibility.js";
 import {
   acpAgentMessageChunkUpdateSchema,
   acpAgentThoughtChunkUpdateSchema,
+  acpUserMessageChunkUpdateSchema,
   acpPlanUpdateSchema,
   acpToolCallUpdateEventSchema,
   extractAcpContentText,
@@ -143,6 +144,16 @@ interface AcpTurnState extends AcceptedUserMessageState {
   };
   agentMessageTextsByItemId: Map<string, string>;
   fsWriteCounter: number;
+  /** Accumulated text of the open replayed user message (import history). */
+  openUserMessageText: string | undefined;
+  /**
+   * Wire `messageId` of the open replayed user message, when the agent sends
+   * one. A chunk with a different messageId starts a new message instead of
+   * concatenating into the open one; agents that never send messageId keep
+   * the prior concatenation behavior.
+   */
+  openUserMessageId: string | undefined;
+  userMessageCounter: number;
   openAssistantMessageIdsByScope: Map<string, string>;
   openReasoningItemIdsByScope: Map<string, string>;
   reasoningItemCounter: number;
@@ -567,17 +578,20 @@ export function createAcpProviderAdapter(
     };
   }
 
-  function buildModelDiscoveryAgentCommand():
-    | {
-        command: string;
-        args: string[];
-        cwd?: string;
-        envVars?: Record<string, string>;
-      }
-    | undefined {
-    if (buildModelListCommand() !== undefined) {
-      return undefined;
-    }
+  /**
+   * The agent's own launch command, sent alongside `model/list` regardless of
+   * whether `buildModelListCommand` also supplies a CLI list command. When
+   * there's no CLI list, the bridge uses this to discover models from a
+   * throwaway ACP session; when there is one, the bridge still uses it for a
+   * bare `initialize` handshake to learn the live `session/load` capability
+   * (agentCapabilities.loadSession) that the CLI list can't report.
+   */
+  function buildModelDiscoveryAgentCommand(): {
+    command: string;
+    args: string[];
+    cwd?: string;
+    envVars?: Record<string, string>;
+  } {
     return {
       command: profile.agentCommand.command,
       args: [...profile.agentCommand.args],
@@ -618,6 +632,9 @@ export function createAcpProviderAdapter(
       },
       agentMessageTextsByItemId: new Map(),
       fsWriteCounter: 0,
+      openUserMessageText: undefined,
+      openUserMessageId: undefined,
+      userMessageCounter: 0,
       openAssistantMessageIdsByScope: new Map(),
       openReasoningItemIdsByScope: new Map(),
       pendingAcceptedUserMessages: [],
@@ -640,6 +657,8 @@ export function createAcpProviderAdapter(
       args.state.agentMessageTextsByItemId.clear();
       args.state.thoughtTextsByItemId.clear();
       args.state.toolCallEventsByCallId.clear();
+      args.state.openUserMessageText = undefined;
+      args.state.openUserMessageId = undefined;
       drainAcceptedUserMessages({
         events: args.events,
         providerThreadId: "",
@@ -664,6 +683,37 @@ export function createAcpProviderAdapter(
   function createReasoningItemId(state: AcpTurnState): string {
     state.reasoningItemCounter += 1;
     return `acp-reasoning-${state.reasoningItemCounter}`;
+  }
+
+  /**
+   * Close the open replayed user message (if any) as a completed userMessage
+   * item. Only imported-history replay accumulates one; a no-op otherwise.
+   */
+  function flushOpenUserMessageItem(
+    events: ThreadEvent[],
+    state: AcpTurnState,
+  ): void {
+    const text = state.openUserMessageText;
+    if (text === undefined || !state.currentTurnId) {
+      return;
+    }
+    state.openUserMessageText = undefined;
+    state.openUserMessageId = undefined;
+    if (text.trim().length === 0) {
+      return;
+    }
+    state.userMessageCounter += 1;
+    events.push({
+      type: "item/completed",
+      threadId: UNSTAMPED_THREAD_ID,
+      providerThreadId: "",
+      scope: turnScope(state.currentTurnId),
+      item: {
+        type: "userMessage",
+        id: `acp-user-${state.userMessageCounter}`,
+        content: [{ type: "text", text }],
+      },
+    });
   }
 
   /** Close the open thought item (if any) with its accumulated content. */
@@ -811,6 +861,7 @@ export function createAcpProviderAdapter(
           state,
           threadId: UNSTAMPED_THREAD_ID,
         });
+        flushOpenUserMessageItem(events, state);
         flushOpenThoughtItem(events, state, parentToolCallId);
         const itemId = turnState.getOrCreateAssistantMessageId({
           assistantIdPrefix: "acp-assistant",
@@ -846,6 +897,7 @@ export function createAcpProviderAdapter(
           state,
           threadId: UNSTAMPED_THREAD_ID,
         });
+        flushOpenUserMessageItem(events, state);
         const itemId = getOrCreateScopedItemId({
           createItemId: () => createReasoningItemId(state),
           openItemIdsByScope: state.openReasoningItemIdsByScope,
@@ -878,6 +930,7 @@ export function createAcpProviderAdapter(
           state,
           threadId: UNSTAMPED_THREAD_ID,
         });
+        flushOpenUserMessageItem(events, state);
         flushOpenThoughtItem(events, state, parentToolCallId);
         flushOpenAgentMessageItem(events, state, parentToolCallId);
         const item = translateAcpToolCallItem(parsed.data, parentToolCallId);
@@ -964,6 +1017,62 @@ export function createAcpProviderAdapter(
         return events;
       }
 
+      case "user_message_chunk": {
+        // Agents replay user input only while loading a session; outside an
+        // import the chunk stays an unhandled provider event.
+        if (!context?.historical) {
+          return buildUnhandledProviderEvents({
+            providerId: profile.providerId,
+            rawEvent: {
+              jsonrpc: "2.0",
+              method: ACP_UPDATE_METHOD,
+              params: { update },
+            },
+            visibilityMetadata: acpVisibilityMetadata,
+            ...(state.currentTurnId ? { turnId: state.currentTurnId } : {}),
+            ...(parentToolCallId ? { parentToolCallId } : {}),
+          });
+        }
+        const parsed = acpUserMessageChunkUpdateSchema.safeParse(update);
+        if (!parsed.success) {
+          return [];
+        }
+        // `user_message_chunk` is classified as noise for visibility
+        // purposes (it's replay-only), so routing a non-text block through
+        // buildUnhandledProviderEvents like the live branch above would
+        // still resolve to a no-op here — falling back to a placeholder
+        // instead keeps the block from being silently and permanently lost
+        // (a later resume deliberately drops replay, so this is the only
+        // chance to persist it).
+        const text =
+          extractAcpContentText(parsed.data.content) ??
+          `[unsupported content: ${parsed.data.content.type}]`;
+        ensureAcpTurnStarted({
+          events,
+          state,
+          threadId: UNSTAMPED_THREAD_ID,
+        });
+        flushOpenThoughtItem(events, state, parentToolCallId);
+        flushOpenAgentMessageItem(events, state, parentToolCallId);
+        // omp (and any agent that does the same) tags each replayed history
+        // entry with a fresh messageId, including distinct user messages,
+        // bashExecution/pythonExecution/compactionSummary entries replayed as
+        // user_message_chunk. A messageId change closes the open message
+        // instead of merging into it; agents that never send messageId keep
+        // the prior concatenation behavior.
+        const messageId = parsed.data.messageId;
+        if (
+          messageId !== undefined &&
+          state.openUserMessageId !== undefined &&
+          messageId !== state.openUserMessageId
+        ) {
+          flushOpenUserMessageItem(events, state);
+        }
+        state.openUserMessageId = messageId ?? state.openUserMessageId;
+        state.openUserMessageText = (state.openUserMessageText ?? "") + text;
+        return events;
+      }
+
       case "plan": {
         const parsed = acpPlanUpdateSchema.safeParse(update);
         if (!parsed.success) {
@@ -1017,6 +1126,7 @@ export function createAcpProviderAdapter(
       return [];
     }
     const events: ThreadEvent[] = [];
+    flushOpenUserMessageItem(events, state);
     flushOpenThoughtItem(events, state, context?.parentToolCallId);
     flushOpenAgentMessageItem(events, state, context?.parentToolCallId);
     const openToolCallStatus: ThreadEventItemStatus =
@@ -1064,6 +1174,24 @@ export function createAcpProviderAdapter(
       threadId: context?.threadId ?? "",
     });
     return events;
+  }
+
+  /**
+   * Stamp turn-framing events of an imported-history replay as historical so
+   * neither the runtime nor the server applies turn-lifecycle side effects.
+   */
+  function markHistoricalTurnFraming(
+    events: ThreadEvent[],
+    context: ProviderTranslationContext | undefined,
+  ): ThreadEvent[] {
+    if (!context?.historical) {
+      return events;
+    }
+    return events.map((event) =>
+      event.type === "turn/started" || event.type === "turn/completed"
+        ? { ...event, historical: true }
+        : event,
+    );
   }
 
   function translateAcpEvent(
@@ -1125,9 +1253,12 @@ export function createAcpProviderAdapter(
         if (!params.success) {
           return [];
         }
-        return translateTurnCompleted(
-          params.data.stopReason,
-          resolveState(context),
+        return markHistoricalTurnFraming(
+          translateTurnCompleted(
+            params.data.stopReason,
+            resolveState(context),
+            context,
+          ),
           context,
         );
       }
@@ -1139,9 +1270,12 @@ export function createAcpProviderAdapter(
         if (!params.success) {
           return [];
         }
-        return translateAcpUpdate(
-          params.data.update,
-          resolveState(context),
+        return markHistoricalTurnFraming(
+          translateAcpUpdate(
+            params.data.update,
+            resolveState(context),
+            context,
+          ),
           context,
         );
       }
@@ -1228,7 +1362,7 @@ export function createAcpProviderAdapter(
   function buildSessionParams(
     command: Extract<
       AdapterCommand,
-      { type: "thread/start" | "thread/resume" }
+      { type: "thread/start" | "thread/resume" | "thread/import" }
     >,
   ): Record<string, unknown> {
     const instructions = buildAcpSessionInstructions(command.options);
@@ -1345,7 +1479,7 @@ export function createAcpProviderAdapter(
             method: "model/list",
             params: {
               ...(listCommand !== undefined ? { listCommand } : {}),
-              ...(agent !== undefined ? { agent } : {}),
+              agent,
               primaryModels: [...(profile.modelCli?.primaryModels ?? [])],
               ...buildReasoningCliParam(),
               ...buildNativeReasoningParam(),
@@ -1375,6 +1509,20 @@ export function createAcpProviderAdapter(
           return {
             kind: "request",
             method: "thread/resume",
+            params: {
+              ...buildSessionParams(command),
+              providerThreadId: command.providerThreadId,
+            },
+          };
+        }
+        case "thread/import": {
+          finishOpenProviderTurn({
+            registry: turnState,
+            threadId: command.threadId,
+          });
+          return {
+            kind: "request",
+            method: "thread/import",
             params: {
               ...buildSessionParams(command),
               providerThreadId: command.providerThreadId,
@@ -1448,6 +1596,7 @@ export function createAcpProviderAdapter(
       if (
         command.type === "thread/start" ||
         command.type === "thread/resume" ||
+        command.type === "thread/import" ||
         command.type === "thread/stop"
       ) {
         const state = turnState.getOrCreate({ threadId: command.threadId });

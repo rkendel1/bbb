@@ -6,6 +6,7 @@ import {
   gte,
   inArray,
   isNotNull,
+  isNull,
   lt,
   lte,
   max,
@@ -2514,6 +2515,42 @@ export function getStoredProviderThreadIdAtOrBeforeSequence(
     .limit(1)
     .get();
   return row?.providerThreadId ?? null;
+}
+
+/**
+ * Reverse lookup for provider-session uniqueness: the most recently touched
+ * non-deleted thread on this host whose event log has ever recorded this
+ * providerThreadId (via thread/identity or any provider-scoped event). Used
+ * to refuse importing an external ACP session that another live bb thread
+ * already binds, since the ACP bridge routes by provider session id and a
+ * second binding would misroute turns between the two threads.
+ */
+export function findLiveThreadIdByProviderThreadId(
+  db: DbQueryConnection,
+  args: { hostId: string; providerThreadId: string },
+): string | null {
+  const row = db
+    .select({ threadId: events.threadId })
+    .from(events)
+    .innerJoin(threads, eq(threads.id, events.threadId))
+    .innerJoin(environments, eq(environments.id, threads.environmentId))
+    .where(
+      and(
+        eq(events.providerThreadId, args.providerThreadId),
+        eq(environments.hostId, args.hostId),
+        isNull(threads.deletedAt),
+      ),
+    )
+    // events.sequence is a per-thread counter (events_thread_sequence_idx is
+    // unique on (threadId, sequence)), so ordering by it across threads picks
+    // whichever matching thread has logged the most events, not the one most
+    // recently touched. Order by wall-clock recency instead; events.id (a
+    // random suffix, not time-sortable) only breaks exact-timestamp ties
+    // deterministically.
+    .orderBy(desc(events.createdAt), desc(events.id))
+    .limit(1)
+    .get();
+  return row?.threadId ?? null;
 }
 
 export function listThreadTurnInterruptionEventStates(

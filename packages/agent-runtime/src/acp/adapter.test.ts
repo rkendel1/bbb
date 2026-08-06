@@ -1133,6 +1133,352 @@ describe("acp adapter event translation", () => {
   });
 });
 
+describe("acp adapter historical replay translation", () => {
+  const HISTORICAL_CONTEXT = { threadId: "thread-1", historical: true };
+
+  function historicalUpdate(update: Record<string, unknown>) {
+    return {
+      jsonrpc: "2.0" as const,
+      method: "acp/update",
+      params: { threadId: "thread-1", update, historical: true },
+    };
+  }
+
+  it("translates replayed history into a historical turn frame", () => {
+    const adapter = createAdapter();
+
+    const userEvents = adapter.translateEvent(
+      historicalUpdate({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "replayed-user" },
+      }),
+      HISTORICAL_CONTEXT,
+    );
+    // The replay opens a synthetic turn marked historical so neither the
+    // runtime nor the server applies turn-lifecycle side effects.
+    expect(userEvents).toEqual([
+      {
+        type: "turn/started",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        historical: true,
+      },
+    ]);
+
+    const agentEvents = adapter.translateEvent(
+      historicalUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "replayed-agent" },
+      }),
+      HISTORICAL_CONTEXT,
+    );
+    // The agent chunk closes the accumulated user message first.
+    expect(agentEvents).toEqual([
+      {
+        type: "item/completed",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        item: {
+          type: "userMessage",
+          id: "acp-user-1",
+          content: [{ type: "text", text: "replayed-user" }],
+        },
+      },
+      {
+        type: "item/agentMessage/delta",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        itemId: "acp-assistant-1",
+        delta: "replayed-agent",
+      },
+    ]);
+
+    const completedEvents = adapter.translateEvent(
+      {
+        jsonrpc: "2.0",
+        method: "acp/turn/completed",
+        params: {
+          threadId: "thread-1",
+          stopReason: "end_turn",
+          historical: true,
+        },
+      },
+      HISTORICAL_CONTEXT,
+    );
+    expect(completedEvents).toEqual([
+      {
+        type: "item/completed",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        item: {
+          type: "agentMessage",
+          id: "acp-assistant-1",
+          text: "replayed-agent",
+        },
+      },
+      {
+        type: "turn/completed",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        status: "completed",
+        historical: true,
+      },
+    ]);
+  });
+
+  it("keeps replayed user messages separate when messageId changes", () => {
+    const adapter = createAdapter();
+
+    const firstEvents = adapter.translateEvent(
+      historicalUpdate({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "Hello world" },
+        messageId: "replay-msg-1",
+      }),
+      HISTORICAL_CONTEXT,
+    );
+    expect(firstEvents).toEqual([
+      {
+        type: "turn/started",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        historical: true,
+      },
+    ]);
+
+    // A messageId change closes the first message instead of merging into it.
+    const secondEvents = adapter.translateEvent(
+      historicalUpdate({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "Fix the bug" },
+        messageId: "replay-msg-2",
+      }),
+      HISTORICAL_CONTEXT,
+    );
+    expect(secondEvents).toEqual([
+      {
+        type: "item/completed",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        item: {
+          type: "userMessage",
+          id: "acp-user-1",
+          content: [{ type: "text", text: "Hello world" }],
+        },
+      },
+    ]);
+
+    const completedEvents = adapter.translateEvent(
+      {
+        jsonrpc: "2.0",
+        method: "acp/turn/completed",
+        params: {
+          threadId: "thread-1",
+          stopReason: "end_turn",
+          historical: true,
+        },
+      },
+      HISTORICAL_CONTEXT,
+    );
+    expect(completedEvents).toEqual([
+      {
+        type: "item/completed",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        item: {
+          type: "userMessage",
+          id: "acp-user-2",
+          content: [{ type: "text", text: "Fix the bug" }],
+        },
+      },
+      {
+        type: "turn/completed",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        status: "completed",
+        historical: true,
+      },
+    ]);
+  });
+
+  it("keeps concatenating replayed user chunks that carry no messageId", () => {
+    const adapter = createAdapter();
+
+    adapter.translateEvent(
+      historicalUpdate({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "Hello " },
+      }),
+      HISTORICAL_CONTEXT,
+    );
+    adapter.translateEvent(
+      historicalUpdate({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "world" },
+      }),
+      HISTORICAL_CONTEXT,
+    );
+    const completedEvents = adapter.translateEvent(
+      {
+        jsonrpc: "2.0",
+        method: "acp/turn/completed",
+        params: {
+          threadId: "thread-1",
+          stopReason: "end_turn",
+          historical: true,
+        },
+      },
+      HISTORICAL_CONTEXT,
+    );
+    expect(completedEvents).toEqual([
+      {
+        type: "item/completed",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        item: {
+          type: "userMessage",
+          id: "acp-user-1",
+          content: [{ type: "text", text: "Hello world" }],
+        },
+      },
+      {
+        type: "turn/completed",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        status: "completed",
+        historical: true,
+      },
+    ]);
+  });
+
+  it("replaces a non-text replayed user message chunk with a placeholder instead of dropping it", () => {
+    const adapter = createAdapter();
+
+    adapter.translateEvent(
+      historicalUpdate({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "image", data: "base64-data", mimeType: "image/png" },
+      }),
+      HISTORICAL_CONTEXT,
+    );
+    const completedEvents = adapter.translateEvent(
+      {
+        jsonrpc: "2.0",
+        method: "acp/turn/completed",
+        params: {
+          threadId: "thread-1",
+          stopReason: "end_turn",
+          historical: true,
+        },
+      },
+      HISTORICAL_CONTEXT,
+    );
+    expect(completedEvents).toEqual([
+      {
+        type: "item/completed",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        item: {
+          type: "userMessage",
+          id: "acp-user-1",
+          content: [{ type: "text", text: "[unsupported content: image]" }],
+        },
+      },
+      {
+        type: "turn/completed",
+        threadId: "",
+        providerThreadId: "",
+        scope: turnScope("turn-1"),
+        status: "completed",
+        historical: true,
+      },
+    ]);
+  });
+
+  it("drops a stranded replayed user message instead of leaking it into a later live turn", () => {
+    const adapter = createAdapter();
+
+    // A replay opens a historical turn and accumulates an unflushed user
+    // message chunk (no messageId change or turn/completed has closed it
+    // yet).
+    adapter.translateEvent(
+      historicalUpdate({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "replayed-user" },
+      }),
+      HISTORICAL_CONTEXT,
+    );
+
+    // thread/stop tears the turn down mid-replay (e.g. another import raced
+    // ahead of the replay finishing), before the trailing turn/completed
+    // ever arrives.
+    adapter.buildCommandPlan({
+      type: "thread/stop",
+      threadId: "thread-1",
+      providerThreadId: "sess-1",
+      activeTurnId: "turn-1",
+    });
+
+    // The trailing historical turn/completed still arrives but is a no-op:
+    // no turn is open anymore.
+    const trailingCompletedEvents = adapter.translateEvent(
+      {
+        jsonrpc: "2.0",
+        method: "acp/turn/completed",
+        params: {
+          threadId: "thread-1",
+          stopReason: "end_turn",
+          historical: true,
+        },
+      },
+      HISTORICAL_CONTEXT,
+    );
+    expect(trailingCompletedEvents).toEqual([]);
+
+    // A live turn then starts; the stranded replay text must not leak into
+    // it as a phantom userMessage item that was never actually sent.
+    const liveEvents = adapter.translateEvent(
+      updateNotification({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "live-agent" },
+      }),
+      THREAD_CONTEXT,
+    );
+    expect(
+      liveEvents.some(
+        (event) =>
+          event.type === "item/completed" && event.item.type === "userMessage",
+      ),
+    ).toBe(false);
+  });
+
+  it("keeps live user_message_chunk updates as unhandled provider events", () => {
+    const adapter = createAdapter();
+    startTurn(adapter);
+    const events = adapter.translateEvent(
+      updateNotification({
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: "not-a-replay" },
+      }),
+      THREAD_CONTEXT,
+    );
+    expect(events.every((event) => event.type !== "item/completed")).toBe(true);
+    expect(events.some((event) => event.type === "turn/started")).toBe(false);
+  });
+});
+
 describe("acp adapter interactive requests", () => {
   it("decodes execute permission requests as command approvals", () => {
     const adapter = createAdapter();

@@ -8,6 +8,13 @@ const isolationTests = findIsolationRequiringTests(__dirname, ["src", "test"]);
 export default defineWorkspaceTestConfig({
   test: {
     silent: "passed-only",
+    // The suite mixes fast unit tests with real git clone / npm install /
+    // esbuild build fixtures (plugin install, bb-app artifact builds); under
+    // full-parallel sandbox load those fixtures can blow past vitest's
+    // default 5s budget even though nothing is hung. Sibling packages that
+    // shell out for similar work (plugin-registry, host-daemon, app) already
+    // raise this for the same reason.
+    testTimeout: 20_000,
     env: {
       BB_DATA_DIR: "/tmp/bb-server-test",
       BB_SERVER_PORT: "49161",

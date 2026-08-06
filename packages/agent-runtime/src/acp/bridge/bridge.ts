@@ -55,6 +55,7 @@ import {
   type AcpBridgeNativeReasoning,
   type AcpBridgePermissionCli,
   type AcpBridgeReasoningCli,
+  type AcpBridgeThreadImportParams,
   type AcpBridgeThreadResumeParams,
   type AcpBridgeThreadStartParams,
 } from "../bridge-protocol.js";
@@ -126,6 +127,19 @@ interface AcpThreadSession {
   promptActive: boolean;
   queuedInputs: PromptInput[][];
   loading: boolean;
+  /**
+   * True for sessions opened via thread/import: session/update notifications
+   * replayed while `loading` are forwarded (marked historical) instead of
+   * being dropped.
+   */
+  importing: boolean;
+  /**
+   * Set once a replayed session/update has been forwarded during import. If
+   * session/load then fails, the adapter has already opened a synthetic
+   * historical turn from that update, so the import failure path must close
+   * it with a historical turn/completed before reporting the error.
+   */
+  historicalReplayForwarded: boolean;
   stopping: boolean;
   /** Resolves when the in-flight bb turn loop fully settles. */
   turnSettled: Promise<void> | undefined;
@@ -134,6 +148,15 @@ interface AcpThreadSession {
 
 const sessionsByBbThreadId = new Map<string, AcpThreadSession>();
 const bbThreadIdByProviderThreadId = new Map<string, string>();
+/**
+ * Reservation table for a reused provider session id between the pre-load
+ * unbound check and the permanent bbThreadIdByProviderThreadId binding.
+ * Without this, two concurrent thread/import (or thread/resume) requests for
+ * the same provider session both pass the pre-load check (neither is bound
+ * yet) and both forward the replay. Claimed right before session/load goes
+ * out and released on any failure path or once the binding is permanent.
+ */
+const pendingProviderThreadIds = new Map<string, string>();
 const pendingRuntimeRequests = new Map<
   number,
   (response: BridgeJsonRpcResponse) => void
@@ -365,6 +388,11 @@ const ACP_DEFAULT_MODEL: AvailableModel = {
 };
 
 const MODEL_LIST_TIMEOUT_MS = 30_000;
+// Bounded well below the server's COMMAND_TIMEOUT_MS (30s): this probe runs
+// concurrently with the CLI catalog fetch on every model/list call for a
+// CLI-list agent, so a slow/hanging agent initialize must not push an
+// otherwise-fast catalog reply out to the server's timeout boundary.
+const SESSION_IMPORT_CAPABILITY_PROBE_TIMEOUT_MS = 10_000;
 const ACP_NATIVE_REASONING_DISCOVERY_TIMEOUT_MS = 5_000;
 const AUTH_REQUIRED_MODEL_LIST_ERROR_MESSAGE =
   "ACP agent is not authenticated.";
@@ -372,10 +400,7 @@ const AUTH_REQUIRED_MODEL_LIST_ERROR_MESSAGE =
 function reasoningSupportFromCli(
   reasoningCli: AcpBridgeReasoningCli | undefined,
 ):
-  | Pick<
-      AvailableModel,
-      "supportedReasoningEfforts" | "defaultReasoningEffort"
-    >
+  | Pick<AvailableModel, "supportedReasoningEfforts" | "defaultReasoningEffort">
   | undefined {
   if (reasoningCli === undefined) {
     return undefined;
@@ -397,10 +422,7 @@ function reasoningSupportFromCli(
 function reasoningSupportFromNativeHint(
   nativeReasoning: AcpBridgeNativeReasoning | undefined,
 ):
-  | Pick<
-      AvailableModel,
-      "supportedReasoningEfforts" | "defaultReasoningEffort"
-    >
+  | Pick<AvailableModel, "supportedReasoningEfforts" | "defaultReasoningEffort">
   | undefined {
   if (nativeReasoning === undefined) {
     return undefined;
@@ -493,8 +515,7 @@ function nativeReasoningLevelToValue(args: {
   nativeReasoning: AcpBridgeNativeReasoning;
   reasoningLevel: ReasoningLevel;
 }): string | undefined {
-  const override =
-    args.nativeReasoning.levelValues?.[args.reasoningLevel];
+  const override = args.nativeReasoning.levelValues?.[args.reasoningLevel];
   if (override !== undefined) {
     return override;
   }
@@ -559,7 +580,10 @@ function applyPermissionCliArgs(
   permissionCli: AcpBridgePermissionCli | undefined,
   permissionMode: AcpSessionPolicy["permissionMode"],
 ): string[] {
-  const permissionArgs = permissionCliArgsForMode(permissionCli, permissionMode);
+  const permissionArgs = permissionCliArgsForMode(
+    permissionCli,
+    permissionMode,
+  );
   if (permissionArgs.length === 0) {
     return [...agentArgs];
   }
@@ -601,6 +625,38 @@ let cachedSessionDiscoveredModels: {
   models: AvailableModel[];
   fetchedAt: number;
 } | null = null;
+// Populated alongside session model discovery from the same `initialize`
+// handshake, so a model/list caller learns whether this agent binary really
+// supports `session/load` (thread/import's actual gate) instead of trusting
+// the static ACP-family capability constant.
+let cachedAcpAgentSupportsSessionImport: {
+  key: string;
+  // undefined means the probe ran but couldn't learn the capability (agent
+  // failed to spawn, initialize errored, or the probe timed out). Still
+  // cached with a fetchedAt so a broken agent is retried at most once per
+  // TTL instead of on every model/list call.
+  supportsSessionImport: boolean | undefined;
+  fetchedAt: number;
+} | null = null;
+
+/**
+ * Both caches are learned from the same `initialize`/`session/new` handshake
+ * and share the same TTL, so keep their freshness in lockstep: whenever the
+ * model cache is (re)written for `key`, re-stamp the capability cache entry
+ * for the same key so it doesn't expire first and silently degrade
+ * model/list's supportsSessionImport gate in the window between the two.
+ */
+function restampSessionImportCapabilityCache(
+  key: string,
+  fetchedAt: number,
+): void {
+  if (cachedAcpAgentSupportsSessionImport?.key === key) {
+    cachedAcpAgentSupportsSessionImport = {
+      ...cachedAcpAgentSupportsSessionImport,
+      fetchedAt,
+    };
+  }
+}
 
 function resolveAcpAuthMethodId(
   authMethods: readonly { id: string }[] | undefined,
@@ -707,6 +763,7 @@ async function loadSessionDiscoveredModels(
     Date.now() - cachedSessionDiscoveredModels.fetchedAt <
       SESSION_MODEL_DISCOVERY_TTL_MS
   ) {
+    restampSessionImportCapabilityCache(key, Date.now());
     return cachedSessionDiscoveredModels.models;
   }
 
@@ -753,6 +810,12 @@ async function loadSessionDiscoveredModels(
           },
           resultSchema: acpInitializeResultSchema,
         });
+        cachedAcpAgentSupportsSessionImport = {
+          key,
+          supportsSessionImport:
+            initializeResult.agentCapabilities?.loadSession ?? false,
+          fetchedAt: Date.now(),
+        };
         await authenticateAcpAgent({
           connection,
           env: childEnv,
@@ -779,11 +842,9 @@ async function loadSessionDiscoveredModels(
     }
 
     if (configOptionModels.length === 0) {
-      cachedSessionDiscoveredModels = {
-        key,
-        models: sessionModels,
-        fetchedAt: Date.now(),
-      };
+      const fetchedAt = Date.now();
+      cachedSessionDiscoveredModels = { key, models: sessionModels, fetchedAt };
+      restampSessionImportCapabilityCache(key, fetchedAt);
       return sessionModels;
     }
 
@@ -796,11 +857,9 @@ async function loadSessionDiscoveredModels(
       reasoningByModel === null
         ? configOptionModels
         : buildModelCatalogFromConfigOptions(modelOption, reasoningByModel);
-    cachedSessionDiscoveredModels = {
-      key,
-      models,
-      fetchedAt: Date.now(),
-    };
+    const fetchedAt = Date.now();
+    cachedSessionDiscoveredModels = { key, models, fetchedAt };
+    restampSessionImportCapabilityCache(key, fetchedAt);
     return models;
   } catch (error) {
     process.stderr.write(
@@ -815,6 +874,117 @@ async function loadSessionDiscoveredModels(
     }
     connection.kill();
   }
+}
+
+/**
+ * Populate the session/load capability cache with a bare `initialize`
+ * handshake, no `session/new`. For agents whose model list comes from a CLI
+ * command (loadAgentModelCatalog), the full session-discovery flow in
+ * loadSessionDiscoveredModels is never run (the catalog already has the
+ * models), so without this the capability cache never gets populated for
+ * them and model/list silently omits supportsSessionImport forever. A no-op
+ * when the cache already has a fresh entry for this exact agent launch.
+ */
+async function probeAcpAgentSupportsSessionImportOnly(
+  agent: AcpBridgeAgentCommand,
+): Promise<void> {
+  const key = JSON.stringify(agent);
+  if (
+    cachedAcpAgentSupportsSessionImport?.key === key &&
+    Date.now() - cachedAcpAgentSupportsSessionImport.fetchedAt <
+      SESSION_MODEL_DISCOVERY_TTL_MS
+  ) {
+    return;
+  }
+  const connection = createAcpAgentConnection({
+    command: agent.command,
+    args: agent.args,
+    cwd: agent.cwd ?? process.cwd(),
+    env: {
+      ...withoutBridgeRuntimeEnv(process.env),
+      ...(agent.envVars ?? {}),
+    },
+    onNotification: () => {},
+    onRequest: (_method, _params, responder) => {
+      responder.error(-32601, "ACP model discovery does not support requests");
+    },
+    onExit: () => {},
+  });
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timeoutReached = new Promise<never>((_, reject) => {
+    timeout = setTimeout(() => {
+      connection.kill();
+      reject(
+        new Error(
+          `ACP session/load capability probe timed out after ${SESSION_IMPORT_CAPABILITY_PROBE_TIMEOUT_MS}ms`,
+        ),
+      );
+    }, SESSION_IMPORT_CAPABILITY_PROBE_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([
+      connection
+        .request({
+          method: "initialize",
+          params: {
+            protocolVersion: ACP_PROTOCOL_VERSION,
+            clientInfo: { name: "bb", version: "1.0.0" },
+            clientCapabilities: {
+              fs: { readTextFile: false, writeTextFile: false },
+              terminal: false,
+            },
+          },
+          resultSchema: acpInitializeResultSchema,
+        })
+        .then((initializeResult) => {
+          cachedAcpAgentSupportsSessionImport = {
+            key,
+            supportsSessionImport:
+              initializeResult.agentCapabilities?.loadSession ?? false,
+            fetchedAt: Date.now(),
+          };
+        }),
+      timeoutReached,
+    ]);
+  } catch (error) {
+    process.stderr.write(
+      `acp bridge: session/load capability probe for "${agent.command}" failed: ${
+        error instanceof Error ? error.message : String(error)
+      }\n`,
+    );
+    // Cache the failure too (as "unknown"), so a broken or slow agent is
+    // probed at most once per TTL instead of respawned on every model/list.
+    cachedAcpAgentSupportsSessionImport = {
+      key,
+      supportsSessionImport: undefined,
+      fetchedAt: Date.now(),
+    };
+  } finally {
+    if (timeout !== undefined) {
+      clearTimeout(timeout);
+    }
+    connection.kill();
+  }
+}
+
+/**
+ * The loadSession capability learned from the most recent `initialize`
+ * handshake for this exact agent launch, if it's still within the model
+ * discovery TTL. Undefined when no live handshake has happened yet (or it's
+ * gone stale) — callers must treat that as "unknown", not "false".
+ */
+function getCachedAcpAgentSupportsSessionImport(
+  agent: AcpBridgeAgentCommand,
+): boolean | undefined {
+  const key = JSON.stringify(agent);
+  if (
+    cachedAcpAgentSupportsSessionImport?.key === key &&
+    Date.now() - cachedAcpAgentSupportsSessionImport.fetchedAt <
+      SESSION_MODEL_DISCOVERY_TTL_MS
+  ) {
+    return cachedAcpAgentSupportsSessionImport.supportsSessionImport;
+  }
+  return undefined;
 }
 
 async function discoverAcpNativeReasoningByModel(args: {
@@ -1426,9 +1596,65 @@ function getSessionByProviderThreadId(
   return bbThreadId ? sessionsByBbThreadId.get(bbThreadId) : undefined;
 }
 
+/**
+ * Defense in depth against two bb threads binding the same provider session:
+ * the server already refuses this at import time, but this process-local map
+ * is the actual turn-routing table (getSessionByProviderThreadId), so an
+ * overwrite here would silently steal routing from the other live session
+ * instead of failing loudly. Called as soon as a reused provider session id
+ * is known, before any notification is sent for it, so a rejected session
+ * never emits history/turn framing for a bb thread it will not end up bound
+ * to.
+ */
+function assertProviderSessionUnboundElsewhere(
+  bbThreadId: string,
+  providerThreadId: string,
+): void {
+  const pendingOwnerThreadId = pendingProviderThreadIds.get(providerThreadId);
+  if (pendingOwnerThreadId !== undefined && pendingOwnerThreadId !== bbThreadId) {
+    throw new Error(
+      `ACP provider session "${providerThreadId}" is already being loaded by bb thread "${pendingOwnerThreadId}"`,
+    );
+  }
+  const boundToOtherThreadId =
+    bbThreadIdByProviderThreadId.get(providerThreadId);
+  if (
+    boundToOtherThreadId === undefined ||
+    boundToOtherThreadId === bbThreadId
+  ) {
+    return;
+  }
+  const otherSession = sessionsByBbThreadId.get(boundToOtherThreadId);
+  if (otherSession && !otherSession.stopping) {
+    throw new Error(
+      `ACP provider session "${providerThreadId}" is already bound to bb thread "${boundToOtherThreadId}"`,
+    );
+  }
+}
+
 type AcpSessionStartParams =
   | { kind: "start"; params: AcpBridgeThreadStartParams }
-  | { kind: "resume"; params: AcpBridgeThreadResumeParams };
+  | { kind: "resume"; params: AcpBridgeThreadResumeParams }
+  | { kind: "import"; params: AcpBridgeThreadImportParams };
+
+/**
+ * Release a pendingProviderThreadIds claim made before session/load went
+ * out. Safe to call unconditionally on every exit path (success or
+ * failure): a no-op for "start" sessions and for a claim this bb thread no
+ * longer owns.
+ */
+function releasePendingProviderThreadIdReservation(
+  request: AcpSessionStartParams,
+  bbThreadId: string,
+): void {
+  if (request.kind === "start") {
+    return;
+  }
+  const { providerThreadId } = request.params;
+  if (pendingProviderThreadIds.get(providerThreadId) === bbThreadId) {
+    pendingProviderThreadIds.delete(providerThreadId);
+  }
+}
 
 async function startAgentSession(
   request: AcpSessionStartParams,
@@ -1497,6 +1723,8 @@ async function startAgentSession(
     promptActive: false,
     queuedInputs: [],
     loading: false,
+    importing: request.kind === "import",
+    historicalReplayForwarded: false,
     stopping: false,
     turnSettled: undefined,
     pendingPermissions: new Set(),
@@ -1526,10 +1754,29 @@ async function startAgentSession(
       initializeResult.agentCapabilities?.loadSession ?? false;
     const mcpServers = await buildSessionMcpServers(params);
 
+    if (request.kind === "import" && !supportsLoadSession) {
+      // An import without session/load would silently degrade to a fresh
+      // history-less session, defeating the whole operation. Fail loudly.
+      throw new Error(
+        `ACP agent "${agentLabel}" does not support session/load, so it ` +
+          "cannot import an existing session.",
+      );
+    }
+
     let sessionId: string | undefined;
     let loadedConfigOptions: readonly AcpConfigOption[] | undefined;
     let loadedModels: AcpSessionModels | undefined;
-    if (request.kind === "resume" && supportsLoadSession) {
+    if (request.kind !== "start" && supportsLoadSession) {
+      // Checked before the session/load request goes out (the reused id is
+      // already known from params): a session this bb thread will not end
+      // up bound to must not emit history/turn framing for it first. The
+      // outer catch below closes any historical replay that still slips
+      // through a race on the re-check after session/load resolves.
+      assertProviderSessionUnboundElsewhere(
+        bbThreadId,
+        request.params.providerThreadId,
+      );
+      pendingProviderThreadIds.set(request.params.providerThreadId, bbThreadId);
       session.loading = true;
       try {
         const configState = await connection.request({
@@ -1544,10 +1791,32 @@ async function startAgentSession(
         loadedConfigOptions = configState?.configOptions;
         loadedModels = configState?.models;
         sessionId = request.params.providerThreadId;
-      } catch {
+      } catch (error) {
+        if (request.kind === "import") {
+          throw new Error(
+            `ACP agent "${agentLabel}" failed to load session ` +
+              `"${request.params.providerThreadId}": ` +
+              `${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
         sessionId = undefined;
       } finally {
         session.loading = false;
+      }
+      // Re-checked here for races: another import could have bound this
+      // provider session id while session/load was in flight.
+      if (sessionId !== undefined) {
+        assertProviderSessionUnboundElsewhere(bbThreadId, sessionId);
+      }
+      if (request.kind === "import" && sessionId !== undefined) {
+        // The agent replays the imported history as session/update
+        // notifications before answering session/load; close the historical
+        // frame so the adapter completes the synthetic replay turn.
+        sendNotification(ACP_TURN_COMPLETED_METHOD, {
+          threadId: bbThreadId,
+          stopReason: "end_turn",
+          historical: true,
+        });
       }
     }
 
@@ -1583,15 +1852,31 @@ async function startAgentSession(
       });
     }
 
+    // Re-checked here too: the branch above only covers a reused (session/load)
+    // id, and this covers the freshly created (session/new) id as well.
+    assertProviderSessionUnboundElsewhere(bbThreadId, sessionId);
+
     session.providerThreadId = sessionId;
     sessionsByBbThreadId.set(bbThreadId, session);
     bbThreadIdByProviderThreadId.set(sessionId, bbThreadId);
+    releasePendingProviderThreadIdReservation(request, bbThreadId);
     sendNotification("thread/identity", {
       threadId: bbThreadId,
       providerThreadId: sessionId,
     });
     return session;
   } catch (error) {
+    releasePendingProviderThreadIdReservation(request, bbThreadId);
+    if (session.historicalReplayForwarded) {
+      // A replay was already forwarded (and the adapter opened a synthetic
+      // historical turn from it) before this failure; close that turn here
+      // regardless of which throw triggered it, or it stays open forever.
+      sendNotification(ACP_TURN_COMPLETED_METHOD, {
+        threadId: bbThreadId,
+        stopReason: "cancelled",
+        historical: true,
+      });
+    }
     session.stopping = true;
     connection.kill();
     removeSession(session);
@@ -1714,16 +1999,26 @@ function handleAgentNotification(
   if (method !== "session/update") {
     return;
   }
-  if (session.loading || session.stopping) {
+  if (session.stopping) {
+    return;
+  }
+  // While session/load is in flight the agent replays the session's history.
+  // A resume drops that replay (bb already has the events); an import must
+  // persist it, so the updates are forwarded marked historical.
+  if (session.loading && !session.importing) {
     return;
   }
   const parsed = acpSessionNotificationParamsSchema.safeParse(params);
   if (!parsed.success) {
     return;
   }
+  if (session.loading) {
+    session.historicalReplayForwarded = true;
+  }
   sendNotification(ACP_UPDATE_METHOD, {
     threadId: session.bbThreadId,
     update: parsed.data.update,
+    ...(session.loading ? { historical: true } : {}),
   });
 }
 
@@ -1757,26 +2052,48 @@ async function handleRequest(
       return;
 
     case "model/list": {
-      const catalog = request.params.listCommand
-        ? await loadAgentModelCatalog(request.params.listCommand)
-        : null;
+      // Run concurrently: the CLI list exec and the ACP capability probe are
+      // independent. Without the probe, an agent with a CLI model list would
+      // never reach the session-discovery code below (the catalog already
+      // satisfies the request) and so would never get its live
+      // supportsSessionImport learned.
+      const [catalog] = await Promise.all([
+        request.params.listCommand
+          ? loadAgentModelCatalog(request.params.listCommand)
+          : Promise.resolve(null),
+        request.params.listCommand && request.params.agent
+          ? probeAcpAgentSupportsSessionImportOnly(request.params.agent)
+          : Promise.resolve(),
+      ]);
       if (catalog) {
-        sendResult(
-          request.id,
-          splitPrimaryModels(
+        const supportsSessionImport = request.params.agent
+          ? getCachedAcpAgentSupportsSessionImport(request.params.agent)
+          : undefined;
+        sendResult(request.id, {
+          ...splitPrimaryModels(
             applyConfiguredReasoningToModels(catalog.models, {
               reasoningCli: request.params.reasoningCli,
               nativeReasoning: request.params.nativeReasoning,
             }),
             request.params.primaryModels,
           ),
-        );
+          ...(supportsSessionImport !== undefined
+            ? { supportsSessionImport }
+            : {}),
+        });
         return;
       }
       const sessionDiscoveredModels =
         request.params.listCommand === undefined && request.params.agent
           ? await loadSessionDiscoveredModels(request.params.agent)
           : null;
+      // Populated as a side effect of the same discovery spawn above (or a
+      // prior one still within TTL); undefined when no live handshake with
+      // this agent has happened yet.
+      const supportsSessionImport =
+        request.params.listCommand === undefined && request.params.agent
+          ? getCachedAcpAgentSupportsSessionImport(request.params.agent)
+          : undefined;
       if (sessionDiscoveredModels) {
         sendResult(request.id, {
           models: applyConfiguredReasoningToModels(sessionDiscoveredModels, {
@@ -1784,6 +2101,9 @@ async function handleRequest(
             nativeReasoning: request.params.nativeReasoning,
           }),
           selectedOnlyModels: [],
+          ...(supportsSessionImport !== undefined
+            ? { supportsSessionImport }
+            : {}),
         });
         return;
       }
@@ -1795,6 +2115,9 @@ async function handleRequest(
           }),
         ],
         selectedOnlyModels: [],
+        ...(supportsSessionImport !== undefined
+          ? { supportsSessionImport }
+          : {}),
       });
       return;
     }
@@ -1811,6 +2134,14 @@ async function handleRequest(
     case "thread/resume": {
       const session = await startAgentSession({
         kind: "resume",
+        params: request.params,
+      });
+      sendResult(request.id, { providerThreadId: session.providerThreadId });
+      return;
+    }
+    case "thread/import": {
+      const session = await startAgentSession({
+        kind: "import",
         params: request.params,
       });
       sendResult(request.id, { providerThreadId: session.providerThreadId });

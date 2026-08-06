@@ -756,6 +756,8 @@ const INTENTIONAL_OPTIONAL_HOST_DAEMON_FIELDS: Record<string, string> = {
     "thread.start may include a storage path so the daemon creates the directory before the agent starts.",
   "hostDaemonCommandSchema.fork":
     "thread.start omits fork unless the new thread should clone an existing provider session; absent means a normal start.",
+  "hostDaemonCommandSchema.sessionImport":
+    "thread.start omits sessionImport unless the new thread binds to an imported external provider session; absent means a normal start.",
   "hostDaemonCommandSchema.inputGroups":
     "thread.start and turn.submit omit inputGroups for ordinary single user-message turns; presence preserves grouped user messages within one turn.",
   "hostDaemonCommandSchema.disallowedTools":
@@ -1036,13 +1038,17 @@ describe("host-daemon local schemas", () => {
 });
 
 describe("host-daemon command schemas", () => {
-  // Version 74 prefixes the provider onto every Pi model id, so an aggregator
-  // model reads `openrouter/deepseek/deepseek-v4-flash` rather than
-  // `deepseek/deepseek-v4-flash`. A daemon on 73 answers `model.list` with the
-  // old unprefixed ids, which the server resolves to a different provider, so
-  // the bump forces an update before the server trusts either side.
-  it("uses protocol version 74 for provider-prefixed Pi model ids", () => {
-    expect(HOST_DAEMON_PROTOCOL_VERSION).toBe(74);
+  // thread.start gained the sessionImport descriptor in version 75 (ACP
+  // session import). Older daemons would silently drop the field and start a
+  // fresh history-less session, so the bump forces an update first.
+  //
+  // The same version also carries the optional provider.list_models
+  // supportsSessionImport result field: the server-side import gate uses it
+  // to derive the live per-agent loadSession capability instead of trusting
+  // the static ACP-family constant. An older daemon simply omits the field,
+  // which the server treats as "unknown" and falls back to the static check.
+  it("uses protocol version 75 for ACP session import", () => {
+    expect(HOST_DAEMON_PROTOCOL_VERSION).toBe(75);
   });
 
   it("binds Plan cancellation to a required turn id and typed result", () => {

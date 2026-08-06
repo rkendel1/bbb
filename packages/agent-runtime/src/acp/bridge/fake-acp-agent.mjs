@@ -9,6 +9,21 @@
  *
  * Env knobs (passed by tests through thread/start envVars):
  * - FAKE_ACP_LOAD_SESSION=1  → advertise + accept session/load
+ * - FAKE_ACP_LOAD_SESSION_ERROR=1
+ *                            → advertise session/load but fail the request;
+ *                              combined with FAKE_ACP_REPLAY_UPDATES, replays
+ *                              a partial history before failing (mimics an
+ *                              agent that streams some updates, then errors)
+ * - FAKE_ACP_REPLAY_UPDATES=1
+ *                            → replay a small scripted history as
+ *                              session/update notifications during
+ *                              session/load (mimics omp's full replay)
+ * - FAKE_ACP_REPLAY_DISTINCT_USER_MESSAGES=1
+ *                            → with FAKE_ACP_REPLAY_UPDATES, replay two
+ *                              separate user_message_chunk messages (each
+ *                              its own messageId, one split across chunks)
+ *                              instead of one, mimicking omp tagging every
+ *                              replayed history entry with a fresh messageId
  * - FAKE_ACP_MODEL_CONFIG=1  → advertise a model configOptions select
  * - FAKE_ACP_MODELS_FIELD=1  → advertise legacy ACP models state
  * - FAKE_ACP_THOUGHT_LEVEL_CONFIG=1
@@ -25,12 +40,20 @@
  * - FAKE_ACP_WRITE_PATH      → target path for the "write-file" prompt
  * - FAKE_ACP_LAUNCH_LOG      → append one line per process launch (used to
  *                              count model-discovery spawns in cache/TTL tests)
+ * - FAKE_ACP_LOAD_SESSION_DELAY_MS=<n>
+ *                            → wait n ms before responding to session/load
+ *                              (widens the in-flight window for concurrent
+ *                              import race tests)
  */
 
 import { createInterface } from "node:readline";
 import { appendFileSync, writeFileSync } from "node:fs";
 
 const loadSession = process.env.FAKE_ACP_LOAD_SESSION === "1";
+const loadSessionError = process.env.FAKE_ACP_LOAD_SESSION_ERROR === "1";
+const replayUpdates = process.env.FAKE_ACP_REPLAY_UPDATES === "1";
+const replayDistinctUserMessages =
+  process.env.FAKE_ACP_REPLAY_DISTINCT_USER_MESSAGES === "1";
 const modelConfig = process.env.FAKE_ACP_MODEL_CONFIG === "1";
 const modelsField = process.env.FAKE_ACP_MODELS_FIELD === "1";
 const thoughtLevelConfig = process.env.FAKE_ACP_THOUGHT_LEVEL_CONFIG === "1";
@@ -38,6 +61,9 @@ const acceptNativeReasoning =
   process.env.FAKE_ACP_ACCEPT_NATIVE_REASONING === "1";
 const setConfigModelError = process.env.FAKE_ACP_SET_CONFIG_MODEL_ERROR === "1";
 const hangInitialize = process.env.FAKE_ACP_HANG_INITIALIZE === "1";
+const loadSessionDelayMs = Number(
+  process.env.FAKE_ACP_LOAD_SESSION_DELAY_MS ?? "0",
+);
 const authMethods = (process.env.FAKE_ACP_AUTH_METHODS ?? "")
   .split(",")
   .map((method) => method.trim())
@@ -91,6 +117,31 @@ function notifyUpdate(update) {
     jsonrpc: "2.0",
     method: "session/update",
     params: { sessionId, update },
+  });
+}
+
+function notifyReplayedUserMessages() {
+  if (!replayDistinctUserMessages) {
+    notifyUpdate({
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "replayed-user" },
+    });
+    return;
+  }
+  notifyUpdate({
+    sessionUpdate: "user_message_chunk",
+    content: { type: "text", text: "Hello " },
+    messageId: "replay-msg-1",
+  });
+  notifyUpdate({
+    sessionUpdate: "user_message_chunk",
+    content: { type: "text", text: "world" },
+    messageId: "replay-msg-1",
+  });
+  notifyUpdate({
+    sessionUpdate: "user_message_chunk",
+    content: { type: "text", text: "Fix the bug" },
+    messageId: "replay-msg-2",
   });
 }
 
@@ -356,8 +407,35 @@ async function handleMessage(message) {
       if (!requireAuthenticated(message)) {
         return;
       }
-      if (loadSession) {
+      if (loadSessionDelayMs > 0) {
+        await sleep(loadSessionDelayMs);
+      }
+      if (loadSession && loadSessionError) {
+        // A replay that then fails still needs to exercise the replayed
+        // updates: the agent may stream part of the history before hitting
+        // whatever made it fail.
+        if (replayUpdates) {
+          notifyReplayedUserMessages();
+          notifyUpdate(messageChunk("replayed-agent"));
+        }
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32603, message: "session storage corrupted" },
+        });
+      } else if (loadSession) {
         captureMcpServers(message);
+        if (replayUpdates) {
+          notifyReplayedUserMessages();
+          notifyUpdate(messageChunk("replayed-agent"));
+          notifyUpdate({
+            sessionUpdate: "tool_call",
+            toolCallId: "replay-tool-1",
+            title: "Replayed tool",
+            kind: "execute",
+            status: "completed",
+          });
+        }
         send({ jsonrpc: "2.0", id: message.id, result: configState() });
       } else {
         send({

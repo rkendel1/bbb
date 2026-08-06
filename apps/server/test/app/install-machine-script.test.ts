@@ -1,10 +1,12 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,12 +28,28 @@ function createFixture(): { binDir: string; dataDir: string; homeDir: string } {
   mkdirSync(binDir, { recursive: true });
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(homeDir, { recursive: true });
+  // The script resolves `node` off PATH; symlink the runner's own node into
+  // the fixture bin dir so it stays reachable once the real PATH is filtered
+  // below, without depending on any particular OS layout.
+  symlinkSync(process.execPath, join(binDir, "node"));
   return { binDir, dataDir, homeDir };
 }
 
 function writeExecutable(path: string, contents: string): void {
   writeFileSync(path, contents);
   chmodSync(path, 0o755);
+}
+
+// A developer machine (or a shared CI cache) can have a real `bb-app` already
+// installed globally on PATH. Tests that exercise the "no bb-app on PATH"
+// fallback must not let that leak in and silently use the real, network-
+// reaching binary instead of the fixture's mocks, so drop any PATH entry that
+// resolves `bb-app` before handing PATH to the script.
+function hermeticPath(binDir: string): string {
+  const inherited = (process.env.PATH ?? "")
+    .split(delimiter)
+    .filter((dir) => dir.length > 0 && !existsSync(join(dir, "bb-app")));
+  return [binDir, ...inherited].join(delimiter);
 }
 
 function runScript(
@@ -45,7 +63,7 @@ function runScript(
       ...process.env,
       BB_DATA_DIR: fixture.dataDir,
       HOME: fixture.homeDir,
-      PATH: `${fixture.binDir}${delimiter}${process.env.PATH ?? ""}`,
+      PATH: hermeticPath(fixture.binDir),
       ...env,
     },
   });
